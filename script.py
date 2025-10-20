@@ -1,20 +1,28 @@
+# script.py (Create Submission File)
+# 이 스크립트는 학습된 모델을 사용하여 테스트 데이터에 대한 최종 예측을 수행하고, 제출 파일을 생성합니다.
+
 import os
 import numpy as np
 import pandas as pd
 import lightgbm as lgb
+from sklearn.ensemble import RandomForestClassifier # RandomForest로 최종 변경
+from catboost import CatBoostClassifier
 from tqdm import tqdm
 import joblib
 import warnings
 
 # ===================================================================
-# ⚙️ 설정 및 경고 메시지 무시
+# ⚙️ 설정 (Configuration)
 # ===================================================================
 warnings.filterwarnings('ignore')
 tqdm.pandas()
 
+BASE_DIR = "./data"
+MODEL_DIR = "./model"
+OUTPUT_DIR = "./output"
 
 # ===================================================================
-# 🛠️ 전처리 유틸리티 함수 (학습 코드와 100% 동일)
+# 🛠️ ✨ 피처 엔지니어링 함수 (main.py와 동일) ✨
 # ===================================================================
 def convert_age(val):
     if pd.isna(val): return np.nan
@@ -24,7 +32,6 @@ def convert_age(val):
     except:
         return np.nan
 
-
 def split_testdate(val):
     try:
         v = int(val)
@@ -32,224 +39,156 @@ def split_testdate(val):
     except:
         return np.nan, np.nan
 
-
 def seq_stat(series, func):
     def calculate(x):
-        if not isinstance(x, str) or x == "":
-            return np.nan
+        if not isinstance(x, str) or x == "": return np.nan
         arr = np.array([float(v) for v in x.split(',')])
-        return func(arr)
-
+        return func(arr) if len(arr) > 0 else np.nan
     return series.progress_apply(calculate)
 
-
-def seq_mean(series):
-    return seq_stat(series, np.nanmean)
-
-
-def seq_std(series):
-    return seq_stat(series, np.nanstd)
-
+def seq_mean(series): return seq_stat(series, np.nanmean)
+def seq_std(series): return seq_stat(series, np.nanstd)
 
 def seq_rate(series, target="1"):
     def calculate_rate(x):
-        if not isinstance(x, str) or x == "":
-            return np.nan
+        if not isinstance(x, str) or x == "": return np.nan
         parts = x.split(',')
-        return parts.count(target) / len(parts)
-
+        return parts.count(target) / len(parts) if len(parts) > 0 else 0
     return series.progress_apply(calculate_rate)
 
+def seq_trend_stat(series, func):
+    def calculate_trend(x):
+        if not isinstance(x, str) or x == "" or "," not in x: return np.nan
+        arr = np.array([float(v) for v in x.split(',')])
+        mid_point = len(arr) // 2
+        if mid_point < 1: return np.nan
+        first_half = arr[:mid_point]
+        second_half = arr[mid_point:]
+        return func(second_half) - func(first_half)
+    return series.progress_apply(calculate_trend)
 
 def masked_mean_from_csv_series(cond_series, val_series, mask_val):
     results = []
     for cond_row, val_row in zip(cond_series.fillna(""), val_series.fillna("")):
-        if not cond_row or not val_row:
-            results.append(np.nan)
-            continue
-        conds = np.array(cond_row.split(','), dtype=float)
+        if not cond_row or not val_row: results.append(np.nan); continue
+        conds = np.array(cond_row.split(','), dtype=float);
         vals = np.array(val_row.split(','), dtype=float)
-        masked_vals = vals[conds == mask_val]
+        masked_vals = vals[conds == mask_val];
         results.append(np.nanmean(masked_vals) if len(masked_vals) > 0 else np.nan)
     return pd.Series(results, index=cond_series.index)
 
+def _safe_div(a, b, eps=1e-6): return a / (b + eps)
 
-def masked_mean_in_set_series(cond_series, val_series, mask_set):
-    results = []
-    for cond_row, val_row in zip(cond_series.fillna(""), val_series.fillna("")):
-        if not cond_row or not val_row:
-            results.append(np.nan)
-            continue
-        conds = np.array(cond_row.split(','), dtype=float)
-        vals = np.array(val_row.split(','), dtype=float)
-        mask = np.isin(conds, list(mask_set))
-        masked_vals = vals[mask]
-        results.append(np.nanmean(masked_vals) if len(masked_vals) > 0 else np.nan)
-    return pd.Series(results, index=cond_series.index)
-
-
-def _has(df, cols):
-    return all(c in df.columns for c in cols)
-
-
-def _safe_div(a, b, eps=1e-6):
-    return a / (b + eps)
-
-
-# ===================================================================
-# 🧬 피처 엔지니어링 함수 (학습 코드와 100% 동일)
-# ===================================================================
-def feature_engineering_A(df_A: pd.DataFrame) -> pd.DataFrame:
-    print("A 검사 데이터 피처 엔지니어링 시작...")
-    df = df_A.copy()
+def feature_engineering(df_raw: pd.DataFrame, group_label: str) -> pd.DataFrame:
+    print(f"\n[{group_label} 그룹] 테스트 데이터 피처 엔지니어링 시작...")
+    df = df_raw.copy()
     df["Age_num"] = df["Age"].map(convert_age)
     ym = df["TestDate"].map(split_testdate)
-    df["Year"] = [y for y, m in ym]
+    df["Year"] = [y for y, m in ym];
     df["Month"] = [m for y, m in ym]
-    df["YearMonthIndex"] = df["Year"] * 12 + df["Month"]
     feats = pd.DataFrame(index=df.index)
-    feats["A1_resp_rate"] = seq_rate(df["A1-3"], "1")
-    feats["A1_rt_mean"] = seq_mean(df["A1-4"])
-    feats["A1_rt_std"] = seq_std(df["A1-4"])
-    rt_left = masked_mean_from_csv_series(df["A1-1"], df["A1-4"], 1)
-    rt_right = masked_mean_from_csv_series(df["A1-1"], df["A1-4"], 2)
-    feats["A1_rt_side_diff"] = rt_left - rt_right
-    rt_slow = masked_mean_from_csv_series(df["A1-2"], df["A1-4"], 1)
-    rt_fast = masked_mean_from_csv_series(df["A1-2"], df["A1-4"], 3)
-    feats["A1_rt_speed_diff"] = rt_slow - rt_fast
-    feats["A2_resp_rate"] = seq_rate(df["A2-3"], "1")
-    feats["A2_rt_mean"] = seq_mean(df["A2-4"])
-    feats["A2_rt_std"] = seq_std(df["A2-4"])
-    feats["A2_rt_cond1_diff"] = masked_mean_from_csv_series(df["A2-1"], df["A2-4"], 1) - masked_mean_from_csv_series(
-        df["A2-1"], df["A2-4"], 3)
-    feats["A2_rt_cond2_diff"] = masked_mean_from_csv_series(df["A2-2"], df["A2-4"], 1) - masked_mean_from_csv_series(
-        df["A2-2"], df["A2-4"], 3)
-    s = df["A3-5"].fillna("")
-    total = s.apply(lambda x: len(x.split(",")) if x else 0)
-    valid = s.apply(lambda x: sum(v in {"1", "2"} for v in x.split(",")) if x else 0)
-    invalid = s.apply(lambda x: sum(v in {"3", "4"} for v in x.split(",")) if x else 0)
-    correct = s.apply(lambda x: sum(v in {"1", "3"} for v in x.split(",")) if x else 0)
-    feats["A3_valid_ratio"] = _safe_div(valid, total)
-    feats["A3_invalid_ratio"] = _safe_div(invalid, total)
-    feats["A3_correct_ratio"] = _safe_div(correct, total)
-    feats["A3_resp2_rate"] = seq_rate(df["A3-6"], "1")
-    feats["A3_rt_mean"] = seq_mean(df["A3-7"])
-    feats["A3_rt_std"] = seq_std(df["A3-7"])
-    feats["A4_acc_rate"] = seq_rate(df["A4-3"], "1")
-    feats["A4_rt_mean"] = seq_mean(df["A4-5"])
-    feats["A4_rt_std"] = seq_std(df["A4-5"])
-    feats["A4_stroop_diff"] = masked_mean_from_csv_series(df["A4-1"], df["A4-5"], 2) - masked_mean_from_csv_series(
-        df["A4-1"], df["A4-5"], 1)
-    feats["A5_acc_rate"] = seq_rate(df["A5-2"], "1")
-    feats["A5_acc_nonchange"] = masked_mean_from_csv_series(df["A5-1"], df["A5-2"], 1)
-    feats["A5_acc_change"] = masked_mean_in_set_series(df["A5-1"], df["A5-2"], {2, 3, 4})
-    feats["A1_speed_acc_tradeoff"] = _safe_div(feats["A1_rt_mean"], feats["A1_resp_rate"])
-    feats["A2_speed_acc_tradeoff"] = _safe_div(feats["A2_rt_mean"], feats["A2_resp_rate"])
-    feats["A4_speed_acc_tradeoff"] = _safe_div(feats["A4_rt_mean"], feats["A4_acc_rate"])
-    for k in ["A1", "A2", "A3", "A4"]:
-        m, s = f"{k}_rt_mean", f"{k}_rt_std"
-        if _has(feats, [m, s]): feats[f"{k}_rt_cv"] = _safe_div(feats[s], feats[m])
-    for name, base in [("A1_rt_side_gap_abs", "A1_rt_side_diff"), ("A1_rt_speed_gap_abs", "A1_rt_speed_diff"),
-                       ("A4_stroop_gap_abs", "A4_stroop_diff")]:
-        if base in feats.columns: feats[name] = feats[base].abs()
-    feats["A5_change_nonchange_gap"] = feats["A5_acc_change"] - feats["A5_acc_nonchange"]
-    drop_cols = df.filter(regex=r'A\d-\d').columns.tolist() + ["Test_id", "Test", "PrimaryKey", "Age", "TestDate"]
-    final_df = pd.concat([df.drop(columns=drop_cols, errors="ignore"), feats], axis=1)
+    
+    if group_label == 'A':
+        rt_col = "A1-4"
+        feats["RT_mean"] = seq_mean(df[rt_col])
+        feats["RT_std"] = seq_std(df[rt_col])
+        feats["RT_trend"] = seq_trend_stat(df[rt_col], np.nanmean)
+        feats["Stroop_diff"] = masked_mean_from_csv_series(df["A4-1"], df["A4-5"], 2) - masked_mean_from_csv_series(df["A4-1"], df["A4-5"], 1)
+        feats["Acc_rate"] = seq_rate(df["A4-3"], "1")
+        feats["Stroop_x_Accuracy"] = feats["Stroop_diff"] * (1 - feats["Acc_rate"])
+    elif group_label == 'B':
+        rt_col = "B1-2"
+        feats["RT_mean"] = seq_mean(df[rt_col]) * 1000
+        feats["RT_std"] = seq_std(df[rt_col]) * 1000
+        feats["Acc_rate"] = seq_rate(df["B4-1"], "1")
+
+    feats["RT_cv"] = _safe_div(feats["RT_std"], feats["RT_mean"])
+    feats["Age_x_RT_cv"] = df["Age_num"] * feats["RT_cv"]
+
+    print("나이-반응속도 극단값 피처 생성 중...")
+    age_q1 = df["Age_num"].quantile(0.25)
+    age_q3 = df["Age_num"].quantile(0.75)
+    rt_q1 = feats["RT_mean"].quantile(0.25)
+    rt_q3 = feats["RT_mean"].quantile(0.75)
+    cond1 = (df["Age_num"] <= age_q1) & (feats["RT_mean"] >= rt_q3)
+    cond2 = (df["Age_num"] >= age_q3) & (feats["RT_mean"] <= rt_q1)
+    feats['Age_RT_Outlier'] = (cond1 | cond2).astype(int)
+
+    base_cols = ["Age_num", "Year", "Month"]
+    final_df = pd.concat([df[base_cols], feats], axis=1)
     final_df.replace([np.inf, -np.inf], np.nan, inplace=True)
-    print("A 검사 피처 엔지니어링 완료.")
     return final_df
-
-
-def feature_engineering_B(df_B: pd.DataFrame) -> pd.DataFrame:
-    print("B 검사 데이터 피처 엔지니어링 시작...")
-    df = df_B.copy()
-    df["Age_num"] = df["Age"].map(convert_age)
-    ym = df["TestDate"].map(split_testdate)
-    df["Year"] = [y for y, m in ym]
-    df["Month"] = [m for y, m in ym]
-    df["YearMonthIndex"] = df["Year"] * 12 + df["Month"]
-    feats = pd.DataFrame(index=df.index)
-    for k in ["B1", "B2", "B3", "B4", "B5"]:
-        if k in ["B1", "B2"]:
-            feats[f"{k}_acc_task1"] = seq_rate(df[f"{k}-1"], "1")
-            feats[f"{k}_acc_task2"] = seq_rate(df[f"{k}-3"], "1")
-            feats[f"{k}_rt_mean"] = seq_mean(df[f"{k}-2"]) * 1000
-            feats[f"{k}_rt_std"] = seq_std(df[f"{k}-2"]) * 1000
-        else:
-            feats[f"{k}_acc_rate"] = seq_rate(df[f"{k}-1"], "1")
-            feats[f"{k}_rt_mean"] = seq_mean(df[f"{k}-2"]) * 1000
-            feats[f"{k}_rt_std"] = seq_std(df[f"{k}-2"]) * 1000
-    for k in ["B6", "B7", "B8"]:
-        feats[f"{k}_acc_rate"] = seq_rate(df[k], "1")
-    for k, acc_col, rt_col in [("B1", "B1_acc_task1", "B1_rt_mean"), ("B2", "B2_acc_task1", "B2_rt_mean"),
-                               ("B3", "B3_acc_rate", "B3_rt_mean"), ("B4", "B4_acc_rate", "B4_rt_mean"),
-                               ("B5", "B5_acc_rate", "B5_rt_mean")]:
-        if _has(feats, [rt_col, acc_col]): feats[f"{k}_speed_acc_tradeoff"] = _safe_div(feats[rt_col], feats[acc_col])
-    for k in ["B1", "B2", "B3", "B4", "B5"]:
-        m, s = f"{k}_rt_mean", f"{k}_rt_std"
-        if _has(feats, [m, s]): feats[f"{k}_rt_cv"] = _safe_div(feats[s], feats[m])
-    drop_cols = df.filter(regex=r'B\d-?\d?').columns.tolist() + ["Test_id", "Test", "PrimaryKey", "Age", "TestDate"]
-    final_df = pd.concat([df.drop(columns=drop_cols, errors="ignore"), feats], axis=1)
-    final_df.replace([np.inf, -np.inf], np.nan, inplace=True)
-    print("B 검사 피처 엔지니어링 완료.")
-    return final_df
-
 
 # ===================================================================
 # 🚀 메인 추론 로직
 # ===================================================================
 def main():
-    # ---- 경로 설정 ----
-    # 대회 서버 환경에 맞게 제공된 기본 경로를 사용합니다.
-    DATA_DIR = "./data"
-    MODEL_DIR = "./model"
-    OUT_DIR   = "./output"
-    OUT_PATH  = os.path.join(OUT_DIR, "submission.csv")
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    
+    # --- 1. 모델 및 중앙값 로더 로드 ---
+    print("앙상블 모델 및 중앙값 로더 로딩 시작...")
+    try:
+        models_A = {
+            'lgbm': joblib.load(os.path.join(MODEL_DIR, "lgbm_model_A.pkl")),
+            'rf': joblib.load(os.path.join(MODEL_DIR, "rf_model_A.pkl")),
+            'cat': joblib.load(os.path.join(MODEL_DIR, "cat_model_A.pkl")),
+        }
+        models_B = {
+            'lgbm': joblib.load(os.path.join(MODEL_DIR, "lgbm_model_B.pkl")),
+            'rf': joblib.load(os.path.join(MODEL_DIR, "rf_model_B.pkl")),
+            'cat': joblib.load(os.path.join(MODEL_DIR, "cat_model_B.pkl")),
+        }
+        median_imputer_A = joblib.load(os.path.join(MODEL_DIR, "median_imputer_A.pkl"))
+        median_imputer_B = joblib.load(os.path.join(MODEL_DIR, "median_imputer_B.pkl"))
+        print("모든 모델 및 로더 로딩 완료.")
+    except FileNotFoundError as e:
+        print(f"[오류] 모델 또는 중앙값 파일을 찾을 수 없습니다: {e}")
+        print("-> 먼저 main.py를 실행하여 모델과 중앙값 파일을 생성해주세요.")
+        return
 
+    # --- 2. 테스트 데이터 로드 및 전처리 ---
+    print("\n테스트 데이터 로딩 및 전처리 시작...")
+    test_A_raw = pd.read_csv(os.path.join(BASE_DIR, "test", "A.csv"))
+    test_B_raw = pd.read_csv(os.path.join(BASE_DIR, "test", "B.csv"))
 
-    # ---- 모델 로드 ----
-    print("Load models...")
-    model_A = joblib.load(os.path.join(MODEL_DIR, "lgbm_A.pkl"))
-    model_B = joblib.load(os.path.join(MODEL_DIR, "lgbm_B.pkl"))
-    print(" OK.")
+    X_A_test = feature_engineering(test_A_raw, 'A')
+    X_B_test = feature_engineering(test_B_raw, 'B')
+    
+    X_A_test_imputed = X_A_test.fillna(median_imputer_A)
+    X_B_test_imputed = X_B_test.fillna(median_imputer_B)
+    
+    # --- 3. 앙상블 추론 ---
+    print("\n앙상블 추론 시작...")
+    
+    # 그룹 A 예측
+    model_A_features = models_A['lgbm'].feature_name_
+    preds_A_list = [
+        models_A['lgbm'].predict_proba(X_A_test[model_A_features])[:, 1],
+        models_A['rf'].predict_proba(X_A_test_imputed[model_A_features])[:, 1],
+        models_A['cat'].predict_proba(X_A_test_imputed[model_A_features])[:, 1],
+    ]
+    final_preds_A = np.mean(preds_A_list, axis=0)
 
-    # ---- 테스트 데이터 로드 ----
-    print("테스트 데이터 로딩 시작...")
-    test_meta = pd.read_csv(os.path.join(DATA_DIR, "test.csv"))
-    test_A_raw = pd.read_csv(os.path.join(DATA_DIR, "test", "A.csv"))
-    test_B_raw = pd.read_csv(os.path.join(DATA_DIR, "test", "B.csv"))
-    print(f"테스트 데이터 로딩 완료. meta={len(test_meta)}, A={len(test_A_raw)}, B={len(test_B_raw)}")
+    # 그룹 B 예측
+    model_B_features = models_B['lgbm'].feature_name_
+    preds_B_list = [
+        models_B['lgbm'].predict_proba(X_B_test[model_B_features])[:, 1],
+        models_B['rf'].predict_proba(X_B_test_imputed[model_B_features])[:, 1],
+        models_B['cat'].predict_proba(X_B_test_imputed[model_B_features])[:, 1],
+    ]
+    final_preds_B = np.mean(preds_B_list, axis=0)
 
-    # ---- 피처 엔지니어링 ----
-    # test.csv 에 있는 Test_id를 기준으로 각 raw 데이터와 병합할 필요 없이,
-    # raw 데이터 자체를 변환하고 나중에 Test_id를 기준으로 합칩니다.
-    X_A_test = feature_engineering_A(test_A_raw)
-    X_B_test = feature_engineering_B(test_B_raw)
-
-    # ---- 예측 ----
-    print("추론 시작...")
-    # 모델이 학습한 피처 순서와 이름을 자동으로 인지하므로, 컬럼 정렬이 필요 없습니다.
-    preds_A = model_A.predict_proba(X_A_test)[:, 1]
-    preds_B = model_B.predict_proba(X_B_test)[:, 1]
-
-    # ---- 제출 파일 생성 ----
-    # 각 예측 결과에 Test_id를 다시 붙여줍니다.
-    df_preds_A = pd.DataFrame({'Test_id': test_A_raw['Test_id'], 'Label': preds_A})
-    df_preds_B = pd.DataFrame({'Test_id': test_B_raw['Test_id'], 'Label': preds_B})
-
-    # A와 B의 예측 결과를 하나로 합칩니다.
+    # --- 4. 제출 파일 생성 ---
+    df_preds_A = pd.DataFrame({'Test_id': test_A_raw['Test_id'], 'Label': final_preds_A})
+    df_preds_B = pd.DataFrame({'Test_id': test_B_raw['Test_id'], 'Label': final_preds_B})
     df_preds = pd.concat([df_preds_A, df_preds_B], ignore_index=True)
 
-    # sample_submission.csv 파일을 기준으로 최종 제출 파일을 만듭니다.
-    submission_df = pd.read_csv(os.path.join(DATA_DIR, "sample_submission.csv"))
-    submission_df = submission_df.drop(columns='Label')  # 기존 Label 컬럼은 제거
+    submission_df = pd.read_csv(os.path.join(BASE_DIR, "sample_submission.csv"))
+    final_submission = submission_df.drop(columns='Label').merge(df_preds, on='Test_id', how='left')
 
-    # Test_id를 기준으로 예측값을 병합합니다.
-    final_submission = submission_df.merge(df_preds, on='Test_id', how='left')
-
-    # submission.csv 로 저장
+    OUT_PATH = os.path.join(OUTPUT_DIR, "submission.csv")
     final_submission.to_csv(OUT_PATH, index=False)
-    print("\n✅ submission.csv 파일 생성 완료!")
+    print(f"\n\n✅ 최종 제출 파일이 '{OUT_PATH}'에 성공적으로 생성되었습니다!")
     print(final_submission.head())
 
 

@@ -1,6 +1,7 @@
-numpy
 pandas
-lightgbm
+numpy
 scikit-learn
-tqdm
+lightgbm
+catboost
 joblib
+tqdm
